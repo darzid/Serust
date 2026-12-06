@@ -1,0 +1,1533 @@
+// === audio-engine.js ===
+// Web Audio + WASM Runtime Bridge for BassSynthEngine + MAutoDynamicEq
+// Supports zero-import WASM shadow instance (instant UI telemetry before AudioContext starts),
+// inline Blob AudioWorkletProcessor, automatic ScriptProcessorNode fallback, A-H slots,
+// Undo/Redo, Parameter Lock, JSON Patch Export/Import, and External Audio PCM Analysis.
+
+
+const _AE_ALL_PARAM_IDS = Object.keys(PARAM_META).map((k) => Number(k));
+const _AE_TELEMETRY_LEN = 864;
+const _AE_TELEMETRY_MIN = 812;
+const _AE_BAND_COUNT = 7;
+const _AE_BAND_BINS = 128;
+const _AE_WT_PREVIEW_LEN = 64;
+const _AE_MAX_UNDO = 50;
+const _AE_USER_PRESET_KEY = 'bass-synth-user-presets-v1';
+
+// Version 1 files kept 12 matrix slots at ids 300..347 with enum destinations.
+function _aeMigrateV1Params(params) {
+  const out = {};
+  const keys = Object.keys(params || {});
+  for (let i = 0; i < keys.length; i++) {
+    const id = Number(keys[i]);
+    let val = Number(params[keys[i]]);
+    if (id >= 300 && id <= 347) {
+      const slot = (id - 300) >> 2;
+      const k = (id - 300) & 3;
+      if (k === 1) val = LEGACY_MOD_DEST_PARAM[val | 0] || 0;
+      out[800 + slot * 8 + k] = val;
+    } else {
+      out[id] = val;
+    }
+  }
+  return out;
+}
+
+function _aeDecodeBase64ToBytes(b64Input) {
+  const clean = b64Input.includes(',') ? b64Input.split(',').pop() : b64Input;
+  const binStr = atob(clean.trim());
+  const len = binStr.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function encodeWav(l, r, sampleRate) {
+  const n = l.length;
+  const buf = new ArrayBuffer(44 + n * 4);
+  const v = new DataView(buf);
+  const str = (o, t) => {
+    for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i));
+  };
+  str(0, 'RIFF');
+  v.setUint32(4, 36 + n * 4, true);
+  str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 2, true);
+  v.setUint32(24, sampleRate, true);
+  v.setUint32(28, sampleRate * 4, true);
+  v.setUint16(32, 4, true);
+  v.setUint16(34, 16, true);
+  str(36, 'data');
+  v.setUint32(40, n * 4, true);
+  for (let i = 0; i < n; i++) {
+    v.setInt16(44 + i * 4, Math.round(Math.max(-1, Math.min(1, l[i])) * 32767), true);
+    v.setInt16(46 + i * 4, Math.round(Math.max(-1, Math.min(1, r[i])) * 32767), true);
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+// Standard MIDI file (format 0) from 16th-note steps: [{ note, vel }] with note < 0 as a rest
+function encodeMidiClip(steps, bpm) {
+  const ppq = 96;
+  const stepTicks = ppq / 4;
+  const ev = [];
+  const vlq = (n) => {
+    const out = [n & 0x7f];
+    while ((n >>= 7) > 0) out.unshift((n & 0x7f) | 0x80);
+    return out;
+  };
+  const us = Math.round(60000000 / Math.max(20, bpm));
+  ev.push(0, 0xff, 0x51, 3, (us >> 16) & 255, (us >> 8) & 255, us & 255);
+  let pending = 0;
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    if (st.note < 0) {
+      pending += stepTicks;
+      continue;
+    }
+    const gate = Math.round(stepTicks * 0.8);
+    ev.push(...vlq(pending), 0x90, st.note & 127, Math.max(1, Math.min(127, Math.round(st.vel * 127))));
+    ev.push(...vlq(gate), 0x80, st.note & 127, 0);
+    pending = stepTicks - gate;
+  }
+  ev.push(...vlq(pending), 0xff, 0x2f, 0);
+  const head = [0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, (ppq >> 8) & 255, ppq & 255];
+  const trk = [0x4d, 0x54, 0x72, 0x6b, (ev.length >>> 24) & 255, (ev.length >> 16) & 255, (ev.length >> 8) & 255, ev.length & 255];
+  return new Blob([new Uint8Array([...head, ...trk, ...ev])], { type: 'audio/midi' });
+}
+
+const KEYBOARD_SCALES = Object.freeze([
+  { name: 'Chromatic', steps: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] },
+  { name: 'Major', steps: [0, 2, 4, 5, 7, 9, 11] },
+  { name: 'Minor', steps: [0, 2, 3, 5, 7, 8, 10] },
+  { name: 'Dorian', steps: [0, 2, 3, 5, 7, 9, 10] },
+  { name: 'Phrygian', steps: [0, 1, 3, 5, 7, 8, 10] },
+  { name: 'Harmonic Minor', steps: [0, 2, 3, 5, 7, 8, 11] },
+  { name: 'Minor Pentatonic', steps: [0, 3, 5, 7, 10] },
+  { name: 'Major Pentatonic', steps: [0, 2, 4, 7, 9] },
+  { name: 'Blues', steps: [0, 3, 5, 6, 7, 10] },
+]);
+
+class BassSynthAudioEngine {
+  constructor() {
+    this._ready = false;
+    this._running = false;
+    this._mode = 'idle'; // 'idle' | 'worklet' | 'script'
+    this._sampleRate = 44100;
+    this._presetIndex = 0;
+    this._userPresetName = null;
+    this._wasmByteLength = 0;
+    this._wasmBytes = null;
+
+    // Shadow main-thread WASM instance (always available synchronously after init)
+    this._shadowExports = null;
+    this._shadowMemory = null;
+    this._shadowHeapF32 = null;
+    this._shadowPtr = 0;
+
+    // Web Audio nodes
+    this._ctx = null;
+    this._workletNode = null;
+    this._scriptNode = null;
+    this._blobUrl = null;
+    this._startPromise = null;
+
+    // Authoritative parameter cache & telemetry mirrors
+    this._params = {};
+    for (let i = 0; i < _AE_ALL_PARAM_IDS.length; i++) {
+      const id = _AE_ALL_PARAM_IDS[i];
+      this._params[id] = PARAM_META[id].default;
+    }
+    this._telemetry = new Float32Array(_AE_TELEMETRY_LEN);
+    this._bandCurves = Array.from({ length: _AE_BAND_COUNT }, () => new Float32Array(_AE_BAND_BINS));
+
+    // A-H slots, A/B compare, Undo/Redo, Locks
+    this._slots = new Array(8).fill(null);
+    this._activeSlot = 0;
+    this._abLastSlot = 1;
+    this._undoStack = [];
+    this._redoStack = [];
+    this._locks = new Set();
+
+    // Event listeners
+    this._listeners = {
+      param: new Set(),
+      preset: new Set(),
+      refresh: new Set(),
+      status: new Set(),
+      note: new Set(),
+    };
+  }
+
+  on(eventName, fn) {
+    if (this._listeners[eventName] && typeof fn === 'function') {
+      this._listeners[eventName].add(fn);
+      return () => this._listeners[eventName].delete(fn);
+    }
+    return () => {};
+  }
+
+  _emit(eventName, ...args) {
+    const set = this._listeners[eventName];
+    if (!set) return;
+    set.forEach((fn) => {
+      try {
+        fn(...args);
+      } catch (err) {
+        // Isolate UI listener exceptions from audio control path
+        if (typeof console !== 'undefined' && console.error) {
+          console.error('[BassSynthAudioEngine listener]', eventName, err);
+        }
+      }
+    });
+  }
+
+  _bindShadowHeap() {
+    if (!this._shadowMemory) return null;
+    if (!this._shadowHeapF32 || this._shadowHeapF32.buffer !== this._shadowMemory.buffer) {
+      this._shadowHeapF32 = new Float32Array(this._shadowMemory.buffer);
+    }
+    return this._shadowHeapF32;
+  }
+
+  async _resolveWasmBytes(wasmBase64OrUrl) {
+    let src = wasmBase64OrUrl;
+    if (!src && typeof window !== 'undefined' && window.__BASS_SYNTH_WASM_B64__) {
+      src = window.__BASS_SYNTH_WASM_B64__;
+    }
+    if (!src && typeof globalThis !== 'undefined' && globalThis.__BASS_SYNTH_WASM_B64__) {
+      src = globalThis.__BASS_SYNTH_WASM_B64__;
+    }
+    if (!src) {
+      throw new Error('No WASM source provided and window.__BASS_SYNTH_WASM_B64__ is empty');
+    }
+    if (src instanceof Uint8Array) {
+      return src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength);
+    }
+    if (src instanceof ArrayBuffer) {
+      return src.slice(0);
+    }
+    if (typeof src === 'string') {
+      const trimmed = src.trim();
+      const looksLikeUrl =
+        trimmed.endsWith('.wasm') ||
+        trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://') ||
+        trimmed.startsWith('./') ||
+        trimmed.startsWith('../') ||
+        trimmed.startsWith('/') ||
+        trimmed.startsWith('blob:');
+      if (looksLikeUrl && !trimmed.startsWith('data:')) {
+        const resp = await fetch(trimmed);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch WASM from ${trimmed}: HTTP ${resp.status}`);
+        }
+        return await resp.arrayBuffer();
+      }
+      const bytes = _aeDecodeBase64ToBytes(trimmed);
+      return bytes.buffer;
+    }
+    throw new Error('Unsupported WASM source type');
+  }
+
+  async _instantiateShadow(sampleRate) {
+    let instance = null;
+    try {
+      if (!this._wasmModule) {
+        if (typeof WebAssembly === 'undefined') {
+          throw new Error('WebAssembly is unavailable in this browser');
+        }
+        const mod = await WebAssembly.compile(this._wasmBytes);
+        const imports = WebAssembly.Module.imports(mod);
+        if (imports && imports.length > 0) {
+          throw new Error(`Expected zero WASM imports, found ${imports.length}`);
+        }
+        this._wasmModule = mod;
+      }
+      instance = await WebAssembly.instantiate(this._wasmModule, {});
+      this._isJsFallback = false;
+      this._wasmError = null;
+    } catch (wasmErr) {
+      this._wasmError = wasmErr && wasmErr.message ? wasmErr.message : String(wasmErr);
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('[BassSynth] WebAssembly blocked or unavailable, switching to JS DSP fallback:', this._wasmError);
+      }
+      instance = createJsFallbackWasmShim();
+      this._isJsFallback = true;
+    }
+
+    if (this._shadowPtr && this._shadowExports && typeof this._shadowExports.engine_destroy === 'function') {
+      this._shadowExports.engine_destroy(this._shadowPtr);
+    }
+    this._shadowExports = instance.exports;
+    this._shadowMemory = instance.exports.memory;
+    this._shadowHeapF32 = null;
+    this._shadowPtr = this._shadowExports.engine_create(sampleRate);
+    this._bindShadowHeap();
+  }
+
+  _syncParamsFromShadow() {
+    if (!this._shadowExports || !this._shadowPtr) return;
+    for (let i = 0; i < _AE_ALL_PARAM_IDS.length; i++) {
+      const id = _AE_ALL_PARAM_IDS[i];
+      this._params[id] = this._shadowExports.engine_get_param(this._shadowPtr, id);
+    }
+  }
+
+  _refreshShadowTelemetry() {
+    if (!this._shadowExports || !this._shadowPtr) return;
+    if (typeof this._shadowExports.engine_refresh_telemetry === 'function') {
+      this._shadowExports.engine_refresh_telemetry(this._shadowPtr);
+    }
+    const tPtr = this._shadowExports.engine_telemetry_ptr(this._shadowPtr);
+    const tLen =
+      typeof this._shadowExports.engine_telemetry_len === 'function'
+        ? this._shadowExports.engine_telemetry_len()
+        : _AE_TELEMETRY_LEN;
+    const heap = this._bindShadowHeap();
+    if (heap && tPtr) {
+      const off = tPtr >>> 2;
+      const count = Math.min(_AE_TELEMETRY_LEN, tLen);
+      // The shadow engine never plays: keep the live arp/clip positions so the UI does not read "stopped".
+      const live = this._workletNode && this._mode === 'worklet';
+      const arpPos = this._telemetry[829];
+      const clipPos = this._telemetry[830];
+      this._telemetry.set(heap.subarray(off, off + count));
+      if (live) {
+        this._telemetry[829] = arpPos;
+        this._telemetry[830] = clipPos;
+      }
+    }
+    if (typeof this._shadowExports.engine_band_curve_ptr === 'function') {
+      for (let b = 0; b < _AE_BAND_COUNT; b++) {
+        const cPtr = this._shadowExports.engine_band_curve_ptr(this._shadowPtr, b);
+        const h = this._bindShadowHeap();
+        if (cPtr && h) {
+          const cOff = cPtr >>> 2;
+          this._bandCurves[b].set(h.subarray(cOff, cOff + _AE_BAND_BINS));
+        } else {
+          this._bandCurves[b].fill(0);
+        }
+      }
+    } else {
+      for (let b = 0; b < _AE_BAND_COUNT; b++) {
+        this._bandCurves[b].fill(0);
+      }
+    }
+  }
+
+  async init(wasmBase64OrUrl) {
+    this._wasmBytes = await this._resolveWasmBytes(wasmBase64OrUrl);
+    this._wasmByteLength = this._wasmBytes.byteLength;
+    await this._instantiateShadow(this._sampleRate);
+    this._syncParamsFromShadow();
+    this._refreshShadowTelemetry();
+    const initialSnap = this.getAllParams();
+    this._slots[0] = { ...initialSnap };
+    this._slots[1] = { ...initialSnap };
+    this._ready = true;
+    this._emit('status', this.getStatus());
+    this._emit('refresh');
+    return this.getStatus();
+  }
+
+  async ensureRunning() {
+    return this.startAudio();
+  }
+
+  async startAudio() {
+    if (!this._ready) {
+      throw new Error('BassSynthAudioEngine.init() must complete before startAudio()');
+    }
+    if (this._running && this._ctx && this._ctx.state === 'running') {
+      return this.getStatus();
+    }
+
+    const AudioCtx =
+      (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) ||
+      (typeof globalThis !== 'undefined' && (globalThis.AudioContext || globalThis.webkitAudioContext));
+    if (!AudioCtx) {
+      throw new Error('Web Audio AudioContext is not available');
+    }
+    if (!this._ctx) {
+      this._ctx = new AudioCtx({ latencyHint: 'interactive' });
+      this._ctx.addEventListener('statechange', () => this._emit('status', this.getStatus()));
+    }
+    // resume() must run synchronously inside every caller's gesture: a call made without
+    // user activation stays pending, so it is never shared with later callers.
+    if (this._ctx.state !== 'running') {
+      await this._ctx.resume();
+    }
+    this._sampleRate = this._ctx.sampleRate || 44100;
+
+    if (!this._startPromise) {
+      this._startPromise = this._buildGraph().catch((err) => {
+        this._startPromise = null;
+        throw err;
+      });
+    }
+    await this._startPromise;
+
+    this._running = true;
+    this._emit('status', this.getStatus());
+    return this.getStatus();
+  }
+
+  async _buildGraph() {
+    const workletStarted = await this._tryStartWorklet();
+    if (!workletStarted) {
+      await this._startScriptProcessorFallback();
+    }
+  }
+
+  async _tryStartWorklet() {
+    if (this._isJsFallback || !this._ctx || !this._ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+      return false;
+    }
+    try {
+      if (!this._blobUrl) {
+        const blob = new Blob([WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' });
+        this._blobUrl = URL.createObjectURL(blob);
+      }
+      await this._ctx.audioWorklet.addModule(this._blobUrl);
+      const snapshotPairs = this._buildSnapshotPairs();
+      const node = new AudioWorkletNode(this._ctx, 'bass-synth-worklet', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        processorOptions: {
+          wasmBytes: this._wasmBytes.slice(0),
+          snapshot: snapshotPairs,
+        },
+      });
+
+      const ok = await new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            console.warn('[BassSynth] AudioWorklet never reported ready, using ScriptProcessor fallback');
+            resolve(false);
+          }
+        }, 3000);
+
+        node.port.onmessage = (ev) => {
+          const msg = ev.data;
+          if (!msg || !msg.type) return;
+          if (msg.type === 'ready') {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(true);
+            }
+          } else if (msg.type === 'error') {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              console.warn('[BassSynth] AudioWorklet init failed, using ScriptProcessor fallback:', msg.message);
+              resolve(false);
+            }
+          } else if (msg.type === 'telemetry') {
+            if (msg.telemetry && msg.telemetry.length >= _AE_TELEMETRY_MIN) {
+              this._telemetry.set(msg.telemetry.subarray(0, Math.min(msg.telemetry.length, _AE_TELEMETRY_LEN)));
+            }
+            if (Array.isArray(msg.bandCurves)) {
+              for (let b = 0; b < _AE_BAND_COUNT; b++) {
+                if (msg.bandCurves[b]) {
+                  this._bandCurves[b].set(msg.bandCurves[b].subarray(0, _AE_BAND_BINS));
+                }
+              }
+            }
+          } else if (msg.type === 'paramSync' && Array.isArray(msg.pairs)) {
+            for (let i = 0; i < msg.pairs.length; i += 2) {
+              const id = msg.pairs[i];
+              const val = msg.pairs[i + 1];
+              if (!this._locks.has(id)) {
+                this._params[id] = val;
+              }
+            }
+            this._emit('refresh');
+          }
+        };
+      });
+
+      if (!ok) {
+        try {
+          node.disconnect();
+        } catch (_) {}
+        return false;
+      }
+
+      node.connect(this._ctx.destination);
+      this._outNode = node;
+      this._workletNode = node;
+      this._mode = 'worklet';
+      // Ensure snapshot is pushed cleanly once connected
+      node.port.postMessage({ type: 'applySnapshot', snapshot: this._buildSnapshotPairs() });
+      this._postLfoGraphs();
+      this._resendUserAudio();
+      return true;
+    } catch (err) {
+      console.warn('[BassSynth] AudioWorklet unavailable, using ScriptProcessor fallback:', err);
+      return false;
+    }
+  }
+
+  async _startScriptProcessorFallback() {
+    if (!this._ctx || typeof this._ctx.createScriptProcessor !== 'function') {
+      throw new Error('Neither AudioWorklet nor ScriptProcessorNode is supported');
+    }
+    const snap = this.getAllParams();
+    this._lfoPending = {};
+    await this._instantiateShadow(this._sampleRate);
+    this._applySnapshotToShadow(snap);
+    const lfoPending = this._lfoPending;
+    this._lfoPending = null;
+    this._restoreLfoGraphs(snap.__lfo.map((b, l) => lfoPending[l] || b));
+
+    const bufSize = 512;
+    const node = this._ctx.createScriptProcessor(bufSize, 0, 2);
+    let blockCount = 0;
+    const every = Math.max(1, Math.round(this._sampleRate / (bufSize * 30)));
+
+    node.onaudioprocess = (ev) => {
+      const outL = ev.outputBuffer.getChannelData(0);
+      const outR = ev.outputBuffer.getChannelData(1);
+      const n = outL.length;
+      if (!this._shadowExports || !this._shadowPtr) {
+        outL.fill(0);
+        outR.fill(0);
+        return;
+      }
+      this._shadowExports.engine_process(this._shadowPtr, n);
+      const lPtr = this._shadowExports.engine_out_l_ptr(this._shadowPtr);
+      const rPtr = this._shadowExports.engine_out_r_ptr(this._shadowPtr);
+      const heap = this._bindShadowHeap();
+      if (heap && lPtr && rPtr) {
+        const lOff = lPtr >>> 2;
+        const rOff = rPtr >>> 2;
+        outL.set(heap.subarray(lOff, lOff + n));
+        outR.set(heap.subarray(rOff, rOff + n));
+      }
+      blockCount++;
+      if (blockCount >= every) {
+        blockCount = 0;
+        const tPtr = this._shadowExports.engine_telemetry_ptr(this._shadowPtr);
+        const h = this._bindShadowHeap();
+        if (h && tPtr) {
+          const tOff = tPtr >>> 2;
+          const tLen = typeof this._shadowExports.engine_telemetry_len === 'function'
+            ? this._shadowExports.engine_telemetry_len()
+            : _AE_TELEMETRY_MIN;
+          this._telemetry.set(h.subarray(tOff, tOff + Math.min(tLen, _AE_TELEMETRY_LEN)));
+        }
+        if (typeof this._shadowExports.engine_band_curve_ptr === 'function') {
+          for (let b = 0; b < _AE_BAND_COUNT; b++) {
+            const cPtr = this._shadowExports.engine_band_curve_ptr(this._shadowPtr, b);
+            const bh = this._bindShadowHeap();
+            if (cPtr && bh) {
+              const cOff = cPtr >>> 2;
+              this._bandCurves[b].set(bh.subarray(cOff, cOff + _AE_BAND_BINS));
+            }
+          }
+        }
+      }
+    };
+
+    node.connect(this._ctx.destination);
+    this._outNode = node;
+    this._scriptNode = node;
+    this._mode = 'script';
+  }
+
+  _buildSnapshotPairs() {
+    const pairs = [];
+    for (let i = 0; i < _AE_ALL_PARAM_IDS.length; i++) {
+      const id = _AE_ALL_PARAM_IDS[i];
+      pairs.push(id, this._params[id]);
+    }
+    return pairs;
+  }
+
+  _applySnapshotToShadow(snap) {
+    if (!snap) return;
+    const hasShadow = !!(this._shadowExports && this._shadowPtr);
+    for (let i = 0; i < _AE_ALL_PARAM_IDS.length; i++) {
+      const id = _AE_ALL_PARAM_IDS[i];
+      if (Object.prototype.hasOwnProperty.call(snap, id)) {
+        const val = Number(snap[id]);
+        if (Number.isFinite(val)) {
+          if (hasShadow) {
+            this._shadowExports.engine_set_param(this._shadowPtr, id, val);
+            this._params[id] = this._shadowExports.engine_get_param(this._shadowPtr, id);
+          } else {
+            const meta = PARAM_META[id];
+            this._params[id] = meta ? Math.max(meta.min, Math.min(meta.max, val)) : val;
+          }
+        }
+      }
+    }
+    if (hasShadow) {
+      this._refreshShadowTelemetry();
+    }
+  }
+
+  getStatus() {
+    return {
+      ready: this._ready,
+      running: this._running && (!this._ctx || this._ctx.state === 'running'),
+      mode: this._mode,
+      sampleRate: this._sampleRate,
+      presetIndex: this._presetIndex,
+      wasmBytes: this._wasmByteLength,
+      isJsFallback: !!this._isJsFallback,
+      wasmError: this._wasmError || null,
+    };
+  }
+
+  setParam(id, val, recordUndo = false) {
+    const numId = Number(id) | 0;
+    const numVal = Number(val);
+    if (!Number.isFinite(numVal)) return;
+
+    if (recordUndo) {
+      this.pushUndo();
+    }
+
+    if (this._shadowExports && this._shadowPtr) {
+      this._shadowExports.engine_set_param(this._shadowPtr, numId, numVal);
+      const clamped = this._shadowExports.engine_get_param(this._shadowPtr, numId);
+      this._params[numId] = clamped;
+      if (numId >= 400 && numId < 800) {
+        this._refreshShadowTelemetry();
+      }
+    } else {
+      this._params[numId] = numVal;
+    }
+
+    const finalVal = this._params[numId];
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'setParam', id: numId, val: finalVal });
+    }
+
+    this._emit('param', numId, finalVal);
+    if (numId >= 400 && numId < 800) {
+      this._emit('refresh');
+    }
+  }
+
+  getParam(id) {
+    const numId = Number(id) | 0;
+    if (Object.prototype.hasOwnProperty.call(this._params, numId)) {
+      return this._params[numId];
+    }
+    if (this._shadowExports && this._shadowPtr) {
+      return this._shadowExports.engine_get_param(this._shadowPtr, numId);
+    }
+    return 0;
+  }
+
+  getAllParams() {
+    const snap = { ...this._params };
+    Object.defineProperty(snap, '__lfo', { value: this._captureLfoGraphs(), enumerable: false });
+    return snap;
+  }
+
+  // --- LFO graphs: point lists travel as blobs [on, gridX, gridY, n, x, y, curve, ...], not as params ---
+  _hasLfoGraphs() {
+    const ex = this._shadowExports;
+    return !!(ex && this._shadowPtr && typeof ex.engine_get_lfo_graph === 'function');
+  }
+
+  _readLfoGraphBlob(l) {
+    if (!this._hasLfoGraphs()) return (this._lfoGraphsJs && this._lfoGraphsJs[l]) || null;
+    const ex = this._shadowExports;
+    const len = ex.engine_get_lfo_graph(this._shadowPtr, l);
+    if (!len) return null;
+    return new Float32Array(ex.memory.buffer, ex.engine_ext_pcm_ptr(this._shadowPtr), len).slice();
+  }
+
+  _writeLfoGraphBlob(l, blob) {
+    if (!blob) return;
+    if (this._lfoPending) this._lfoPending[l] = blob;
+    if (!this._hasLfoGraphs()) {
+      this._lfoGraphsJs = this._lfoGraphsJs || [];
+      this._lfoGraphsJs[l] = blob;
+      return;
+    }
+    const ex = this._shadowExports;
+    new Float32Array(ex.memory.buffer, ex.engine_ext_pcm_ptr(this._shadowPtr), blob.length).set(blob);
+    ex.engine_set_lfo_graph(this._shadowPtr, l, blob.length);
+    this._params[1780 + l] = ex.engine_get_param(this._shadowPtr, 1780 + l);
+  }
+
+  _captureLfoGraphs() {
+    const out = [];
+    for (let l = 0; l < 10; l++) out.push(this._readLfoGraphBlob(l));
+    return out;
+  }
+
+  _postLfoGraphs(graphs) {
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'lfoGraphs', graphs: graphs || this._captureLfoGraphs() });
+    }
+  }
+
+  _restoreLfoGraphs(graphs) {
+    if (!Array.isArray(graphs)) return;
+    for (let l = 0; l < graphs.length; l++) this._writeLfoGraphBlob(l, graphs[l]);
+    this._postLfoGraphs(graphs);
+  }
+
+  getLfoGraph(lfoIdx) {
+    const b = this._readLfoGraphBlob(lfoIdx | 0);
+    if (!b || b.length < 10) {
+      return { on: false, gridX: 8, gridY: 8, points: [{ x: 0, y: 0, c: 0 }, { x: 0.5, y: 1, c: 0 }, { x: 1, y: 0, c: 0 }] };
+    }
+    const points = [];
+    for (let i = 0; i < b[3]; i++) points.push({ x: b[4 + 3 * i], y: b[5 + 3 * i], c: b[6 + 3 * i] });
+    return { on: b[0] >= 0.5, gridX: b[1], gridY: b[2], points };
+  }
+
+  setLfoGraph(lfoIdx, graph, recordUndo = false) {
+    const l = lfoIdx | 0;
+    if (l < 0 || l > 9 || !graph || !Array.isArray(graph.points) || graph.points.length < 2) return;
+    if (recordUndo) this.pushUndo();
+    const pts = graph.points.slice(0, 64);
+    const blob = new Float32Array(4 + 3 * pts.length);
+    blob[0] = graph.on === false ? 0 : 1;
+    blob[1] = graph.gridX || 8;
+    blob[2] = graph.gridY || 8;
+    blob[3] = pts.length;
+    for (let i = 0; i < pts.length; i++) {
+      blob[4 + 3 * i] = pts[i].x;
+      blob[5 + 3 * i] = pts[i].y;
+      blob[6 + 3 * i] = pts[i].c || 0;
+    }
+    this._writeLfoGraphBlob(l, blob);
+    if (this._workletNode && this._mode === 'worklet') {
+      const graphs = new Array(10).fill(null);
+      graphs[l] = this._readLfoGraphBlob(l) || blob;
+      this._postLfoGraphs(graphs);
+    }
+    this._emit('param', 1780 + l, blob[0]);
+  }
+
+  applySnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    const filtered = {};
+    const keys = Object.keys(snapshot);
+    for (let i = 0; i < keys.length; i++) {
+      const id = Number(keys[i]);
+      if (!Number.isFinite(id)) continue;
+      if (this._locks.has(id) || id === 8) continue; // 8 = transport, never part of a snapshot
+      filtered[id] = Number(snapshot[keys[i]]);
+    }
+    this._applySnapshotToShadow(filtered);
+    if (Array.isArray(snapshot.__lfo)) {
+      for (let l = 0; l < snapshot.__lfo.length; l++) this._writeLfoGraphBlob(l, snapshot.__lfo[l]);
+    }
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'applySnapshot', snapshot: this._buildSnapshotPairs() });
+      if (Array.isArray(snapshot.__lfo)) this._postLfoGraphs(snapshot.__lfo);
+    }
+    this._emit('refresh');
+  }
+
+  // --- Recording and export ---
+  getAudioContext() {
+    return this._ctx || null;
+  }
+
+  isRecording() {
+    return !!this._rec;
+  }
+
+  async startRecording() {
+    if (this._rec) return;
+    await this.ensureRunning();
+    if (!this._ctx || !this._outNode) throw new Error('Audio is not running');
+    const tap = this._ctx.createScriptProcessor(4096, 2, 2);
+    const rec = { tap, l: [], r: [], frames: 0 };
+    tap.onaudioprocess = (ev) => {
+      const inL = ev.inputBuffer.getChannelData(0);
+      const inR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
+      rec.l.push(new Float32Array(inL));
+      rec.r.push(new Float32Array(inR));
+      rec.frames += inL.length;
+    };
+    this._outNode.connect(tap);
+    tap.connect(this._ctx.destination);
+    this._rec = rec;
+    this._emit('record', true);
+  }
+
+  getRecordingSeconds() {
+    return this._rec ? this._rec.frames / this._ctx.sampleRate : 0;
+  }
+
+  stopRecording() {
+    const rec = this._rec;
+    if (!rec) return null;
+    this._rec = null;
+    try {
+      this._outNode.disconnect(rec.tap);
+      rec.tap.disconnect();
+    } catch (_) {}
+    rec.tap.onaudioprocess = null;
+    const join = (chunks) => {
+      const out = new Float32Array(rec.frames);
+      let o = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        out.set(chunks[i], o);
+        o += chunks[i].length;
+      }
+      return out;
+    };
+    this._emit('record', false);
+    return { l: join(rec.l), r: join(rec.r), sampleRate: this._ctx.sampleRate };
+  }
+
+  // Offline render of the running pattern through a private engine copy (faster than real time)
+  bouncePattern(bars = 4, tailBars = 1) {
+    const ex = this._shadowExports;
+    if (!ex || typeof ex.engine_import_patch !== 'function' || typeof ex.engine_destroy !== 'function') {
+      throw new Error('Bounce needs the Rust engine');
+    }
+    const sr = this._ctx ? this._ctx.sampleRate : this._sampleRate || 48000;
+    const p = ex.engine_create(sr);
+    try {
+      const bytes = new TextEncoder().encode(this.getPatchText());
+      new Uint8Array(ex.memory.buffer, ex.engine_text_ptr(p), bytes.length).set(bytes);
+      ex.engine_import_patch(p, bytes.length);
+      const audio = this._userAudio || {};
+      Object.keys(audio).forEach((k) => {
+        const e = audio[k];
+        new Float32Array(ex.memory.buffer, ex.engine_ext_pcm_ptr(p), e.pcm.length).set(e.pcm);
+        if (e.kind === 'wavetable' && e.slot > 0) ex.engine_load_user_wavetable_slot(p, e.slot);
+        else if (e.kind === 'wavetable') ex.engine_load_user_wavetable(p);
+        else ex.engine_load_user_sample(p, e.slot, e.pcm.length, e.cycles);
+      });
+      const bpm = this.getParam(1) || 120;
+      const barFrames = Math.round((240 / bpm) * sr);
+      const main = barFrames * bars;
+      const total = main + barFrames * tailBars;
+      const l = new Float32Array(total);
+      const r = new Float32Array(total);
+      ex.engine_set_param(p, 9, this.getParam(9));
+      ex.engine_set_param(p, 8, 1);
+      let pos = 0;
+      let stopped = false;
+      while (pos < total) {
+        if (!stopped && pos >= main) {
+          ex.engine_set_param(p, 8, 0);
+          ex.engine_all_notes_off(p);
+          stopped = true;
+        }
+        const n = Math.min(128, (stopped ? total : main) - pos);
+        ex.engine_process(p, n);
+        l.set(new Float32Array(ex.memory.buffer, ex.engine_out_l_ptr(p), n), pos);
+        r.set(new Float32Array(ex.memory.buffer, ex.engine_out_r_ptr(p), n), pos);
+        pos += n;
+      }
+      return { l, r, sampleRate: sr };
+    } finally {
+      ex.engine_destroy(p);
+    }
+  }
+
+  // Keyboard TRANSPOSE / KEY / SCALE: out-of-scale notes conform to the scale
+  setKeyboardTuning(t) {
+    this._kbTuning = { transpose: 0, key: 0, scale: 0, ...(this._kbTuning || {}), ...t };
+    this.allNotesOff();
+    this._noteMap = {};
+  }
+
+  getKeyboardTuning() {
+    return { transpose: 0, key: 0, scale: 0, ...(this._kbTuning || {}) };
+  }
+
+  _mapNote(src) {
+    const t = this.getKeyboardTuning();
+    let n = src + (t.transpose | 0);
+    const sc = KEYBOARD_SCALES[t.scale | 0];
+    if (sc && sc.steps.length < 12) {
+      const rel = (((n - t.key) % 12) + 12) % 12;
+      let best = 0;
+      for (let i = 0; i < sc.steps.length; i++) if (sc.steps[i] <= rel) best = sc.steps[i];
+      n -= rel - best;
+    }
+    return Math.max(0, Math.min(127, n));
+  }
+
+  // Patch text of a freshly created engine (the reference synth's "Init Preset")
+  getInitPatchText() {
+    const ex = this._shadowExports;
+    if (!ex || typeof ex.engine_export_patch !== 'function' || typeof ex.engine_destroy !== 'function') return null;
+    if (typeof ex.engine_init_patch !== 'function') return null;
+    const p = ex.engine_create(this._ctx ? this._ctx.sampleRate : 48000);
+    ex.engine_init_patch(p);
+    const len = ex.engine_export_patch(p);
+    const text = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ex.engine_text_ptr(p), len).slice());
+    ex.engine_destroy(p);
+    return text;
+  }
+
+  noteOn(midiNote, velocity = 0.85) {
+    const srcNote = Math.max(0, Math.min(127, Number(midiNote) | 0));
+    const note = this._mapNote(srcNote);
+    this._noteMap = this._noteMap || {};
+    this._noteMap[srcNote] = note;
+    const vel = Math.max(0.05, Math.min(1.0, Number(velocity) || 0.85));
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'noteOn', note, vel });
+    } else if (this._shadowExports && this._shadowPtr) {
+      this._shadowExports.engine_note_on(this._shadowPtr, note, vel);
+    }
+    this._emit('note', { note: srcNote, on: true, velocity: vel });
+  }
+
+  noteOff(midiNote, releaseVelocity) {
+    const srcNote = Math.max(0, Math.min(127, Number(midiNote) | 0));
+    const map = this._noteMap || {};
+    const note = map[srcNote] != null ? map[srcNote] : srcNote;
+    delete map[srcNote];
+    const vel = Number.isFinite(releaseVelocity) ? Math.max(0, Math.min(1, releaseVelocity)) : null;
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'noteOff', note, vel });
+    } else if (this._shadowExports && this._shadowPtr) {
+      if (vel != null && typeof this._shadowExports.engine_note_off_vel === 'function') {
+        this._shadowExports.engine_note_off_vel(this._shadowPtr, note, vel);
+      } else {
+        this._shadowExports.engine_note_off(this._shadowPtr, note);
+      }
+    }
+    this._emit('note', { note: srcNote, on: false, velocity: 0 });
+  }
+
+  allNotesOff() {
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'allNotesOff' });
+    } else if (this._shadowExports && this._shadowPtr) {
+      this._shadowExports.engine_all_notes_off(this._shadowPtr);
+    }
+    this._emit('note', { note: -1, on: false, velocity: 0 });
+  }
+
+  loadPreset(index) {
+    const count = PRESET_NAMES.length;
+    const idx = ((Number(index) | 0) % count + count) % count;
+    this._userPresetName = null;
+    this.pushUndo();
+    const lockedValues = {};
+    this._locks.forEach((id) => {
+      lockedValues[id] = this.getParam(id);
+    });
+
+    if (this._shadowExports && this._shadowPtr) {
+      this._shadowExports.engine_load_preset(this._shadowPtr, idx);
+      this._syncParamsFromShadow();
+      this._locks.forEach((id) => {
+        this._shadowExports.engine_set_param(this._shadowPtr, id, lockedValues[id]);
+        this._params[id] = lockedValues[id];
+      });
+      this._refreshShadowTelemetry();
+    }
+
+    this._presetIndex = idx;
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'loadPreset', index: idx });
+      this._postLfoGraphs();
+      if (this._locks.size > 0) {
+        const lockPairs = [];
+        this._locks.forEach((id) => {
+          lockPairs.push(id, lockedValues[id]);
+        });
+        this._workletNode.port.postMessage({ type: 'applySnapshot', snapshot: lockPairs });
+      }
+    }
+
+    this._emit('preset', idx);
+    this._emit('refresh');
+    this._emit('status', this.getStatus());
+  }
+
+  eqAction(actionId) {
+    const act = Number(actionId) | 0;
+    this.pushUndo();
+    const lockedValues = {};
+    this._locks.forEach((id) => {
+      lockedValues[id] = this.getParam(id);
+    });
+
+    if (this._shadowExports && this._shadowPtr) {
+      this._shadowExports.engine_eq_action(this._shadowPtr, act);
+      this._syncParamsFromShadow();
+      this._locks.forEach((id) => {
+        this._shadowExports.engine_set_param(this._shadowPtr, id, lockedValues[id]);
+        this._params[id] = lockedValues[id];
+      });
+      this._refreshShadowTelemetry();
+    }
+
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'eqAction', action: act });
+      if (this._locks.size > 0) {
+        const lockPairs = [];
+        this._locks.forEach((id) => {
+          lockPairs.push(id, lockedValues[id]);
+        });
+        this._workletNode.port.postMessage({ type: 'applySnapshot', snapshot: lockPairs });
+      }
+    }
+    this._emit('refresh');
+  }
+
+  getTelemetry() {
+    return this._telemetry;
+  }
+
+  getBandCurve(bandIdx) {
+    const b = Number(bandIdx) | 0;
+    if (b < 0 || b >= _AE_BAND_COUNT) return new Float32Array(_AE_BAND_BINS);
+    if (this._mode !== 'worklet' && this._shadowExports && this._shadowPtr) {
+      if (typeof this._shadowExports.engine_band_curve_ptr === 'function') {
+        const ptr = this._shadowExports.engine_band_curve_ptr(this._shadowPtr, b);
+        const heap = this._bindShadowHeap();
+        if (ptr && heap) {
+          const off = ptr >>> 2;
+          this._bandCurves[b].set(heap.subarray(off, off + _AE_BAND_BINS));
+        }
+      }
+    }
+    return this._bandCurves[b];
+  }
+
+  getWavetablePreview(bank, frame) {
+    const out = new Float32Array(_AE_WT_PREVIEW_LEN);
+    if (!this._shadowExports || !this._shadowPtr) return out;
+    const b = Math.max(0, Math.min(11, Number(bank) | 0));
+    const f = Math.max(0, Math.min(15, Number(frame) | 0));
+    const ptr = this._shadowExports.engine_wt_preview_ptr(this._shadowPtr, b, f);
+    const heap = this._bindShadowHeap();
+    if (ptr && heap) {
+      const off = ptr >>> 2;
+      out.set(heap.subarray(off, off + _AE_WT_PREVIEW_LEN));
+    }
+    return out;
+  }
+
+  // kind 0: Float32Array of 768 min/max pairs; kind 1: 64 columns x 24 harmonic magnitudes
+  getSampleView(bank, kind) {
+    const out = new Float32Array(1536);
+    const ex = this._shadowExports;
+    if (!ex || !this._shadowPtr || typeof ex.engine_sample_view_ptr !== 'function') return null;
+    const ptr = ex.engine_sample_view_ptr(this._shadowPtr, Math.max(0, bank | 0), kind ? 1 : 0);
+    const heap = this._bindShadowHeap();
+    if (ptr && heap) out.set(heap.subarray(ptr >>> 2, (ptr >>> 2) + 1536));
+    return out;
+  }
+
+  _pushUserAudio(entry) {
+    const ex = this._shadowExports;
+    if (ex && this._shadowPtr && typeof ex.engine_load_user_sample === 'function') {
+      const dstPtr = ex.engine_ext_pcm_ptr(this._shadowPtr);
+      const heap = this._bindShadowHeap();
+      if (dstPtr && heap) {
+        heap.set(entry.pcm, dstPtr >>> 2);
+        if (entry.kind === 'wavetable' && entry.slot > 0) ex.engine_load_user_wavetable_slot(this._shadowPtr, entry.slot);
+        else if (entry.kind === 'wavetable') ex.engine_load_user_wavetable(this._shadowPtr);
+        else ex.engine_load_user_sample(this._shadowPtr, entry.slot, entry.pcm.length, entry.cycles);
+      }
+    }
+    if (this._workletNode && this._mode === 'worklet') {
+      this._workletNode.port.postMessage({ type: 'userAudio', ...entry });
+    }
+  }
+
+  _resendUserAudio() {
+    const all = this._userAudio || {};
+    Object.keys(all).forEach((k) => this._pushUserAudio(all[k]));
+  }
+
+  supportsUserAudio() {
+    return !!(this._shadowExports && typeof this._shadowExports.engine_load_user_sample === 'function');
+  }
+
+  async _decodeMono(arrayBuffer) {
+    let ctx = this._ctx;
+    let tempCtx = null;
+    if (!ctx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) throw new Error('AudioContext unavailable for decoding audio');
+      tempCtx = new AudioCtx();
+      ctx = tempCtx;
+    }
+    try {
+      const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      const mono = new Float32Array(decoded.length);
+      for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+        const d = decoded.getChannelData(ch);
+        for (let i = 0; i < mono.length; i++) mono[i] += d[i] / decoded.numberOfChannels;
+      }
+      return { mono, sampleRate: decoded.sampleRate };
+    } finally {
+      if (tempCtx && tempCtx.close) tempCtx.close().catch(() => {});
+    }
+  }
+
+  // Load an audio file as user sample `slot` (0..3). `rootHz` is the pitch the recording plays at.
+  async loadUserSampleFile(slot, arrayBuffer, rootHz = 65.41) {
+    const { mono, sampleRate } = await this._decodeMono(arrayBuffer);
+    const max = this.userPcmMax();
+    const stride = mono.length > max ? mono.length / max : 1;
+    const n = Math.min(mono.length, max);
+    const pcm = new Float32Array(n);
+    let peak = 1e-6;
+    for (let i = 0; i < n; i++) {
+      pcm[i] = mono[Math.min(mono.length - 1, Math.floor(i * stride))];
+      peak = Math.max(peak, Math.abs(pcm[i]));
+    }
+    for (let i = 0; i < n; i++) pcm[i] *= 0.95 / peak;
+    const seconds = mono.length / sampleRate;
+    const entry = { kind: 'sample', slot: slot | 0, pcm, cycles: Math.max(0.01, rootHz * seconds) };
+    this._userAudio = this._userAudio || {};
+    this._userAudio['s' + (slot | 0)] = entry;
+    this._pushUserAudio(entry);
+    this._emit('userAudio');
+    return { seconds, samples: n };
+  }
+
+  userPcmMax() {
+    const ex = this._shadowExports;
+    return ex && typeof ex.engine_user_pcm_max === 'function' ? ex.engine_user_pcm_max() : 65536;
+  }
+
+  supportsContentSlots() {
+    return !!(this._shadowExports && typeof this._shadowExports.engine_load_user_wavetable_slot === 'function');
+  }
+
+  // Mono PCM at its own sample rate into user sample `slot`; the pitch reference is MIDI 36.
+  setUserSamplePcm(slot, pcm, sampleRate) {
+    const n = Math.min(pcm.length, this.userPcmMax());
+    const data = n === pcm.length ? pcm : pcm.subarray(0, n);
+    const entry = { kind: 'sample', slot: slot | 0, pcm: data, cycles: Math.max(0.01, 65.40639 * (n / sampleRate)) };
+    this._userAudio = this._userAudio || {};
+    this._userAudio['s' + (slot | 0)] = entry;
+    this._pushUserAudio(entry);
+    this._emit('userAudio');
+  }
+
+  // 16 x 1024 samples into the content wavetable slot of oscillator `osc` (bank 9 + osc)
+  setContentWavetable(osc, pcm) {
+    if (!pcm || pcm.length !== 16 * 1024 || !this.supportsContentSlots()) return false;
+    const slot = 1 + Math.max(0, Math.min(2, osc | 0));
+    const entry = { kind: 'wavetable', slot, pcm, cycles: 1 };
+    this._userAudio = this._userAudio || {};
+    this._userAudio['wt' + slot] = entry;
+    this._pushUserAudio(entry);
+    this._emit('userAudio');
+    return true;
+  }
+
+  getUserSample(slot) {
+    const e = this._userAudio && this._userAudio['s' + (slot | 0)];
+    return e ? e.pcm : null;
+  }
+
+  // 16 frames x 1024 samples
+  setUserWavetable(pcm) {
+    if (!pcm || pcm.length !== 16 * 1024) return;
+    const entry = { kind: 'wavetable', slot: 0, pcm, cycles: 1 };
+    this._userAudio = this._userAudio || {};
+    this._userAudio.wt = entry;
+    this._pushUserAudio(entry);
+    this._emit('userAudio');
+  }
+
+  // Slice an audio file into 16 single-cycle frames spread across its length.
+  async loadUserWavetableFile(arrayBuffer) {
+    const { mono } = await this._decodeMono(arrayBuffer);
+    const pcm = new Float32Array(16 * 1024);
+    const frameSrc = Math.max(64, Math.min(2048, Math.floor(mono.length / 16)));
+    for (let f = 0; f < 16; f++) {
+      const start = Math.floor((f / 16) * Math.max(0, mono.length - frameSrc));
+      for (let i = 0; i < 1024; i++) {
+        const p = start + (i / 1024) * frameSrc;
+        const i0 = Math.min(mono.length - 1, Math.floor(p));
+        const i1 = Math.min(mono.length - 1, i0 + 1);
+        const w = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / 1024);
+        pcm[f * 1024 + i] = (mono[i0] + (mono[i1] - mono[i0]) * (p - i0)) * (0.15 + 0.85 * w);
+      }
+    }
+    this.setUserWavetable(pcm);
+  }
+
+  // Additive wavetable from two harmonic magnitude sets (frame 1 morphs to frame 16).
+  setUserWavetableHarmonics(harmA, harmB) {
+    const pcm = new Float32Array(16 * 1024);
+    const H = Math.min(harmA.length, harmB.length);
+    for (let f = 0; f < 16; f++) {
+      const m = f / 15;
+      for (let h = 0; h < H; h++) {
+        const a = harmA[h] + (harmB[h] - harmA[h]) * m;
+        if (a < 0.001) continue;
+        const w = (2 * Math.PI * (h + 1)) / 1024;
+        for (let i = 0; i < 1024; i++) pcm[f * 1024 + i] += a * Math.sin(w * i);
+      }
+    }
+    this.setUserWavetable(pcm);
+    try {
+      localStorage.setItem('bass-synth-user-wt-v1', JSON.stringify({ a: Array.from(harmA), b: Array.from(harmB) }));
+    } catch (_) {}
+  }
+
+  getUserWavetableHarmonics() {
+    try {
+      const d = JSON.parse(localStorage.getItem('bass-synth-user-wt-v1') || 'null');
+      if (d && Array.isArray(d.a) && Array.isArray(d.b)) return d;
+    } catch (_) {}
+    return null;
+  }
+
+  // MIDI CC learn
+  _loadMidiMap() {
+    if (this._midiMap) return this._midiMap;
+    try {
+      this._midiMap = JSON.parse(localStorage.getItem('bass-synth-midi-map-v1') || '{}') || {};
+    } catch (_) {
+      this._midiMap = {};
+    }
+    return this._midiMap;
+  }
+
+  startMidiLearn(paramId) {
+    this._midiLearnTarget = Number(paramId);
+    this._emit('midiLearn', this._midiLearnTarget);
+  }
+
+  clearMidiLearn(paramId) {
+    const map = this._loadMidiMap();
+    Object.keys(map).forEach((cc) => {
+      if (map[cc] === Number(paramId)) delete map[cc];
+    });
+    try {
+      localStorage.setItem('bass-synth-midi-map-v1', JSON.stringify(map));
+    } catch (_) {}
+  }
+
+  // Returns true when the CC was consumed by a learned mapping
+  handleMidiCc(cc, value01) {
+    const map = this._loadMidiMap();
+    if (this._midiLearnTarget != null) {
+      map[cc] = this._midiLearnTarget;
+      this._midiLearnTarget = null;
+      try {
+        localStorage.setItem('bass-synth-midi-map-v1', JSON.stringify(map));
+      } catch (_) {}
+      this._emit('midiLearn', null);
+    }
+    const id = map[cc];
+    if (id == null) return false;
+    const meta = PARAM_META[id];
+    if (!meta) return false;
+    const v = meta.log && meta.min > 0
+      ? meta.min * Math.pow(meta.max / meta.min, value01)
+      : meta.min + (meta.max - meta.min) * value01;
+    this.setParam(id, v, false);
+    return true;
+  }
+
+  async analyzeAudioFile(arrayBuffer) {
+    if (!this._ready || !this._shadowExports || !this._shadowPtr) {
+      throw new Error('Engine not initialized');
+    }
+    let ctx = this._ctx;
+    let tempCtx = null;
+    if (!ctx) {
+      const AudioCtx =
+        (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) ||
+        (typeof globalThis !== 'undefined' && (globalThis.AudioContext || globalThis.webkitAudioContext));
+      if (!AudioCtx) throw new Error('AudioContext unavailable for decoding audio');
+      tempCtx = new AudioCtx();
+      ctx = tempCtx;
+    }
+
+    try {
+      const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      const chCount = decoded.numberOfChannels || 1;
+      const totalLen = decoded.length;
+      const maxLen =
+        typeof this._shadowExports.engine_ext_pcm_max === 'function'
+          ? this._shadowExports.engine_ext_pcm_max()
+          : 65536;
+      const outLen = Math.min(totalLen, maxLen);
+      const mono = new Float32Array(outLen);
+      const invCh = 1.0 / chCount;
+      const stride = totalLen > maxLen ? totalLen / maxLen : 1;
+
+      for (let ch = 0; ch < chCount; ch++) {
+        const chData = decoded.getChannelData(ch);
+        for (let i = 0; i < outLen; i++) {
+          mono[i] += chData[Math.min(totalLen - 1, Math.floor(i * stride))] * invCh;
+        }
+      }
+
+      const dstPtr = this._shadowExports.engine_ext_pcm_ptr(this._shadowPtr);
+      const heap = this._bindShadowHeap();
+      if (dstPtr && heap) {
+        heap.set(mono, dstPtr >>> 2);
+        this._shadowExports.engine_analyze_ext_pcm(this._shadowPtr, outLen);
+        this._refreshShadowTelemetry();
+      }
+      if (this._workletNode && this._mode === 'worklet') {
+        this._workletNode.port.postMessage({ type: 'analyzeExtPcm', pcm: mono });
+      }
+      this._emit('refresh');
+      return { samples: outLen, sampleRate: decoded.sampleRate };
+    } finally {
+      if (tempCtx && typeof tempCtx.close === 'function') {
+        try {
+          await tempCtx.close();
+        } catch (_) {}
+      }
+    }
+  }
+
+  saveSlot(slotIdx) {
+    const idx = Math.max(0, Math.min(7, Number(slotIdx) | 0));
+    this._slots[idx] = this.getAllParams();
+    this._activeSlot = idx;
+    this._emit('refresh');
+  }
+
+  loadSlot(slotIdx) {
+    const idx = Math.max(0, Math.min(7, Number(slotIdx) | 0));
+    if (this._activeSlot !== idx) {
+      this._abLastSlot = this._activeSlot;
+    }
+    this._slots[this._activeSlot] = this.getAllParams();
+    this._activeSlot = idx;
+    if (this._slots[idx]) {
+      this.pushUndo();
+      this.applySnapshot(this._slots[idx]);
+    } else {
+      this._slots[idx] = this.getAllParams();
+      this._emit('refresh');
+    }
+  }
+
+  getActiveSlot() {
+    return this._activeSlot;
+  }
+
+  toggleAB() {
+    const target = this._activeSlot === 0 ? (this._abLastSlot === 0 ? 1 : this._abLastSlot) : 0;
+    this.loadSlot(target);
+    return this._activeSlot;
+  }
+
+  pushUndo() {
+    this._undoStack.push(this.getAllParams());
+    if (this._undoStack.length > _AE_MAX_UNDO) {
+      this._undoStack.shift();
+    }
+    this._redoStack.length = 0;
+  }
+
+  undo() {
+    if (this._undoStack.length === 0) return false;
+    this._redoStack.push(this.getAllParams());
+    const prev = this._undoStack.pop();
+    this.applySnapshot(prev);
+    return true;
+  }
+
+  redo() {
+    if (this._redoStack.length === 0) return false;
+    this._undoStack.push(this.getAllParams());
+    const next = this._redoStack.pop();
+    this.applySnapshot(next);
+    return true;
+  }
+
+  getPatchText() {
+    const ex = this._shadowExports;
+    if (ex && this._shadowPtr && typeof ex.engine_export_patch === 'function') {
+      const len = ex.engine_export_patch(this._shadowPtr);
+      const ptr = ex.engine_text_ptr(this._shadowPtr);
+      const bytes = new Uint8Array(ex.memory.buffer, ptr, len);
+      return new TextDecoder().decode(bytes.slice());
+    }
+    const lines = ['BSP4'];
+    const ids = Object.keys(this._params).map(Number).sort((x, y) => x - y);
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] === 4 || ids[i] === 8 || ids[i] === 422 || ids[i] === 1800 || ids[i] === 1801) continue;
+      lines.push(`${ids[i]}=${this._params[ids[i]]}`);
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  loadPatchText(text) {
+    if (typeof text !== 'string' || !/^BSP[1-4]/.test(text)) {
+      throw new Error('Not a Bass Synth patch');
+    }
+    this.pushUndo();
+    const locked = {};
+    this._locks.forEach((id) => {
+      locked[id] = this.getParam(id);
+    });
+    const ex = this._shadowExports;
+    let done = false;
+    if (ex && this._shadowPtr && typeof ex.engine_import_patch === 'function') {
+      const bytes = new TextEncoder().encode(text);
+      if (bytes.length <= ex.engine_text_max()) {
+        const ptr = ex.engine_text_ptr(this._shadowPtr);
+        new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+        done = ex.engine_import_patch(this._shadowPtr, bytes.length) === 1;
+        if (done) {
+          this._syncParamsFromShadow();
+          this._locks.forEach((id) => {
+            ex.engine_set_param(this._shadowPtr, id, locked[id]);
+            this._params[id] = locked[id];
+          });
+          this._refreshShadowTelemetry();
+          if (this._workletNode && this._mode === 'worklet') {
+            this._workletNode.port.postMessage({ type: 'allNotesOff' });
+            this._workletNode.port.postMessage({ type: 'applySnapshot', snapshot: this._buildSnapshotPairs() });
+            this._postLfoGraphs();
+          }
+        }
+      }
+    }
+    if (!done) {
+      const snap = {};
+      const lines = text.split('\n');
+      for (let i = 1; i < lines.length; i++) {
+        const eq = lines[i].indexOf('=');
+        if (eq < 1) continue;
+        const id = Number(lines[i].slice(0, eq));
+        const val = Number(lines[i].slice(eq + 1));
+        if (Number.isFinite(id) && Number.isFinite(val)) snap[id] = val;
+      }
+      this.applySnapshot(snap);
+    }
+    this._emit('refresh');
+  }
+
+  listUserPresets() {
+    try {
+      const raw = globalThis.localStorage ? globalThis.localStorage.getItem(_AE_USER_PRESET_KEY) : null;
+      const list = raw ? JSON.parse(raw) : [];
+      return Array.isArray(list) ? list.filter((p) => p && typeof p.name === 'string' && typeof p.patch === 'string') : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  _storeUserPresets(list) {
+    try {
+      globalThis.localStorage.setItem(_AE_USER_PRESET_KEY, JSON.stringify(list));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  saveUserPreset(name) {
+    const clean = String(name || '').trim().slice(0, 48);
+    if (!clean) return false;
+    const list = this.listUserPresets().filter((p) => p.name !== clean);
+    list.push({ name: clean, patch: this.getPatchText() });
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    if (!this._storeUserPresets(list)) return false;
+    this._userPresetName = clean;
+    this._emit('preset', this._presetIndex);
+    return true;
+  }
+
+  loadUserPreset(name) {
+    const hit = this.listUserPresets().find((p) => p.name === name);
+    if (!hit) return false;
+    this.loadPatchText(hit.patch);
+    this._userPresetName = hit.name;
+    this._emit('preset', this._presetIndex);
+    this._emit('status', this.getStatus());
+    return true;
+  }
+
+  deleteUserPreset(name) {
+    const list = this.listUserPresets();
+    const next = list.filter((p) => p.name !== name);
+    if (next.length === list.length || !this._storeUserPresets(next)) return false;
+    if (this._userPresetName === name) this._userPresetName = null;
+    this._emit('preset', this._presetIndex);
+    return true;
+  }
+
+  getUserPresetName() {
+    return this._userPresetName;
+  }
+
+  exportJson() {
+    return JSON.stringify(
+      {
+        format: 'bass-synth-patch',
+        version: 2,
+        name: this._userPresetName || PRESET_NAMES[this._presetIndex] || 'Patch',
+        presetIndex: this._presetIndex,
+        locks: Array.from(this._locks),
+        patch: this.getPatchText(),
+      },
+      null,
+      2
+    );
+  }
+
+  importJson(str) {
+    if (typeof str === 'string' && /^BSP[1-4]/.test(str)) {
+      this.loadPatchText(str);
+      this._emit('preset', this._presetIndex);
+      return;
+    }
+    const parsed = typeof str === 'string' ? JSON.parse(str) : str;
+    if (!parsed || typeof parsed !== 'object' || (!parsed.params && !parsed.patch)) {
+      throw new Error('Invalid Bass Synth patch JSON');
+    }
+    if (Array.isArray(parsed.locks)) {
+      this._locks = new Set(parsed.locks.map((x) => Number(x)));
+    }
+    if (Number.isFinite(parsed.presetIndex)) {
+      const count = PRESET_NAMES.length;
+      this._presetIndex = ((parsed.presetIndex | 0) % count + count) % count;
+    }
+    if (typeof parsed.patch === 'string') {
+      this.loadPatchText(parsed.patch);
+    } else {
+      this.pushUndo();
+      this.applySnapshot(_aeMigrateV1Params(parsed.params));
+    }
+    this._userPresetName = null;
+    this._emit('preset', this._presetIndex);
+    this._emit('status', this.getStatus());
+  }
+
+  isLocked(id) {
+    return this._locks.has(Number(id) | 0);
+  }
+
+  toggleLock(id) {
+    const numId = Number(id) | 0;
+    if (this._locks.has(numId)) {
+      this._locks.delete(numId);
+    } else {
+      this._locks.add(numId);
+    }
+    this._emit('refresh');
+    return this._locks.has(numId);
+  }
+}

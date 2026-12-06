@@ -1,0 +1,271 @@
+// === worklet-code.js ===
+// Inline AudioWorkletProcessor source string for zero-server Blob URL loading
+// Runs bass-synth-wasm off the main thread in 128-sample audio quanta.
+
+const WORKLET_PROCESSOR_SOURCE = `
+class BassSynthWorkletProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.exports = null;
+    this.memory = null;
+    this.heapF32 = null;
+    this.ptr = 0;
+    this.ready = false;
+    this.blockCounter = 0;
+    this.telemetryEvery = Math.max(1, Math.round((typeof sampleRate === 'number' ? sampleRate : 44100) / (128 * 30)));
+    this.pendingSnapshot = null;
+
+    this.port.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg || !msg.type) return;
+      this._handleMessage(msg);
+    };
+
+    const opts = options && options.processorOptions ? options.processorOptions : null;
+    if (opts && opts.wasmBytes) {
+      if (opts.snapshot) this.pendingSnapshot = opts.snapshot;
+      this._initWasm(opts.wasmBytes);
+    }
+  }
+
+  _bindMemory() {
+    if (!this.memory) return null;
+    if (!this.heapF32 || this.heapF32.buffer !== this.memory.buffer) {
+      this.heapF32 = new Float32Array(this.memory.buffer);
+    }
+    return this.heapF32;
+  }
+
+  async _initWasm(wasmBytes) {
+    try {
+      const buf = wasmBytes instanceof ArrayBuffer ? wasmBytes : wasmBytes.buffer;
+      const result = await WebAssembly.instantiate(buf, {});
+      const instance = result.instance || result;
+      this.exports = instance.exports;
+      this.memory = this.exports.memory;
+      const sr = typeof sampleRate === 'number' ? sampleRate : 44100;
+      this.ptr = this.exports.engine_create(sr);
+      this._bindMemory();
+      if (this.pendingSnapshot) {
+        this._applySnapshotInternal(this.pendingSnapshot);
+        this.pendingSnapshot = null;
+      }
+      this.ready = true;
+      this._postTelemetry(true);
+      this.port.postMessage({ type: 'ready', sampleRate: sr });
+    } catch (err) {
+      this.port.postMessage({ type: 'error', message: String(err && err.message ? err.message : err) });
+    }
+  }
+
+  _applySnapshotInternal(snap) {
+    if (!this.exports || !this.ptr || !snap) return;
+    if (Array.isArray(snap)) {
+      for (let i = 0; i < snap.length; i += 2) {
+        this.exports.engine_set_param(this.ptr, snap[i] >>> 0, snap[i + 1]);
+      }
+    } else {
+      const keys = Object.keys(snap);
+      for (let i = 0; i < keys.length; i++) {
+        const id = Number(keys[i]);
+        const val = Number(snap[keys[i]]);
+        if (Number.isFinite(id) && Number.isFinite(val)) {
+          this.exports.engine_set_param(this.ptr, id >>> 0, val);
+        }
+      }
+    }
+    if (typeof this.exports.engine_refresh_telemetry === 'function') {
+      this.exports.engine_refresh_telemetry(this.ptr);
+    }
+  }
+
+  _collectBandCurves() {
+    if (typeof this.exports.engine_band_curve_ptr !== 'function') return null;
+    const curves = new Array(7);
+    const heap = this._bindMemory();
+    for (let b = 0; b < 7; b++) {
+      const cPtr = this.exports.engine_band_curve_ptr(this.ptr, b);
+      const h = this._bindMemory();
+      if (cPtr && h) {
+        const off = cPtr >>> 2;
+        curves[b] = new Float32Array(h.subarray(off, off + 128));
+      } else {
+        curves[b] = new Float32Array(128);
+      }
+    }
+    return curves;
+  }
+
+  _postTelemetry(includeBands) {
+    if (!this.ready || !this.exports || !this.ptr) return;
+    const tPtr = this.exports.engine_telemetry_ptr(this.ptr);
+    const tLen = typeof this.exports.engine_telemetry_len === 'function'
+      ? this.exports.engine_telemetry_len()
+      : 812;
+    const heap = this._bindMemory();
+    if (!heap || !tPtr) return;
+    const off = tPtr >>> 2;
+    const telemetry = new Float32Array(heap.subarray(off, off + tLen));
+    const bandCurves = includeBands ? this._collectBandCurves() : null;
+    this.port.postMessage({ type: 'telemetry', telemetry, bandCurves });
+  }
+
+  _postParamSync() {
+    if (!this.ready || !this.exports || !this.ptr) return;
+    const pairs = [];
+    const ranges = [
+      [0, 19], [100, 159], [160, 165], [170, 175], [180, 189], [190, 199],
+      [200, 229],
+      [230, 269],
+      [270, 287], [290, 297], [800, 1055], [1100, 1159], [1200, 1399], [1400, 1410], [1420, 1431], [1440, 1484], [1500, 1506], [1600, 1664], [1700, 1799], [1900, 1999], [2000, 2199], [1800, 1812], [1820, 1851], [2200, 2235], [2300, 2305], [2310, 2323], [2330, 2333], [2340, 2345], [2360, 2391], [2400, 2404], [2500, 2559], [2410, 2421], [400, 422], [500, 716], [720, 726], [728, 734], [736, 742], [744, 750]
+    ];
+    for (let r = 0; r < ranges.length; r++) {
+      const start = ranges[r][0];
+      const end = ranges[r][1];
+      for (let id = start; id <= end; id++) {
+        pairs.push(id, this.exports.engine_get_param(this.ptr, id));
+      }
+    }
+    this.port.postMessage({ type: 'paramSync', pairs });
+  }
+
+  _handleMessage(msg) {
+    if (msg.type === 'init') {
+      if (msg.snapshot) this.pendingSnapshot = msg.snapshot;
+      if (msg.wasmBytes && !this.ready) {
+        this._initWasm(msg.wasmBytes);
+      }
+      return;
+    }
+    if (!this.ready || !this.exports || !this.ptr) {
+      if (msg.type === 'applySnapshot' && msg.snapshot) {
+        this.pendingSnapshot = msg.snapshot;
+      }
+      return;
+    }
+
+    switch (msg.type) {
+      case 'setParam':
+        this.exports.engine_set_param(this.ptr, msg.id >>> 0, msg.val);
+        if (msg.id >= 400 && typeof this.exports.engine_refresh_telemetry === 'function') {
+          this.exports.engine_refresh_telemetry(this.ptr);
+        }
+        break;
+      case 'applySnapshot':
+        this._applySnapshotInternal(msg.snapshot);
+        this._postTelemetry(true);
+        break;
+      case 'noteOn':
+        this.exports.engine_note_on(this.ptr, msg.note >>> 0, msg.vel);
+        break;
+      case 'noteOff':
+        if (msg.vel != null && typeof this.exports.engine_note_off_vel === 'function') {
+          this.exports.engine_note_off_vel(this.ptr, msg.note >>> 0, msg.vel);
+        } else {
+          this.exports.engine_note_off(this.ptr, msg.note >>> 0);
+        }
+        break;
+      case 'allNotesOff':
+        this.exports.engine_all_notes_off(this.ptr);
+        break;
+      case 'loadPreset':
+        this.exports.engine_load_preset(this.ptr, msg.index >>> 0);
+        this._postParamSync();
+        this._postTelemetry(true);
+        break;
+      case 'eqAction':
+        this.exports.engine_eq_action(this.ptr, msg.action >>> 0);
+        this._postParamSync();
+        this._postTelemetry(true);
+        break;
+      case 'analyzeExtPcm': {
+        const pcm = msg.pcm;
+        if (pcm && pcm.length > 0) {
+          const maxLen = typeof this.exports.engine_ext_pcm_max === 'function'
+            ? this.exports.engine_ext_pcm_max()
+            : 65536;
+          const n = Math.min(pcm.length, maxLen);
+          const dstPtr = this.exports.engine_ext_pcm_ptr(this.ptr);
+          const heap = this._bindMemory();
+          if (dstPtr && heap) {
+            heap.set(pcm.subarray(0, n), dstPtr >>> 2);
+            this.exports.engine_analyze_ext_pcm(this.ptr, n);
+            this._postTelemetry(true);
+          }
+        }
+        break;
+      }
+      case 'userAudio': {
+        const pcm = msg.pcm;
+        const dstPtr = this.exports.engine_ext_pcm_ptr(this.ptr);
+        const heap = this._bindMemory();
+        if (pcm && dstPtr && heap && typeof this.exports.engine_load_user_sample === 'function') {
+          const cap = typeof this.exports.engine_user_pcm_max === 'function' ? this.exports.engine_user_pcm_max() : 65536;
+          const n = Math.min(pcm.length, cap);
+          heap.set(pcm.subarray(0, n), dstPtr >>> 2);
+          if (msg.kind === 'wavetable' && msg.slot > 0 && typeof this.exports.engine_load_user_wavetable_slot === 'function') {
+            this.exports.engine_load_user_wavetable_slot(this.ptr, msg.slot >>> 0);
+          } else if (msg.kind === 'wavetable') this.exports.engine_load_user_wavetable(this.ptr);
+          else this.exports.engine_load_user_sample(this.ptr, msg.slot >>> 0, n, msg.cycles);
+        }
+        break;
+      }
+      case 'lfoGraphs': {
+        const graphs = msg.graphs;
+        if (Array.isArray(graphs) && typeof this.exports.engine_set_lfo_graph === 'function') {
+          for (let l = 0; l < graphs.length; l++) {
+            const blob = graphs[l];
+            const dstPtr = this.exports.engine_ext_pcm_ptr(this.ptr);
+            const heap = this._bindMemory();
+            if (!blob || !dstPtr || !heap) continue;
+            heap.set(blob, dstPtr >>> 2);
+            this.exports.engine_set_lfo_graph(this.ptr, l, blob.length);
+          }
+        }
+        break;
+      }
+      case 'requestSync':
+        this._postParamSync();
+        this._postTelemetry(true);
+        break;
+    }
+  }
+
+  process(inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out[1] || out[0];
+    const frames = outL.length;
+
+    if (!this.ready || !this.exports || !this.ptr) {
+      outL.fill(0);
+      if (outR !== outL) outR.fill(0);
+      return true;
+    }
+
+    this.exports.engine_process(this.ptr, frames);
+    const lPtr = this.exports.engine_out_l_ptr(this.ptr);
+    const rPtr = this.exports.engine_out_r_ptr(this.ptr);
+    const heap = this._bindMemory();
+    if (heap && lPtr && rPtr) {
+      const lOff = lPtr >>> 2;
+      const rOff = rPtr >>> 2;
+      outL.set(heap.subarray(lOff, lOff + frames));
+      if (outR !== outL) {
+        outR.set(heap.subarray(rOff, rOff + frames));
+      }
+    }
+
+    this.blockCounter++;
+    if (this.blockCounter >= this.telemetryEvery) {
+      this.blockCounter = 0;
+      this._postTelemetry(true);
+    }
+
+    return true;
+  }
+}
+
+registerProcessor('bass-synth-worklet', BassSynthWorkletProcessor);
+`;
